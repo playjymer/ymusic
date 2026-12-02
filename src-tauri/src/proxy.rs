@@ -6,7 +6,12 @@ pub async fn start_local_proxy() -> Result<u16, Box<dyn std::error::Error + Send
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let local_addr = listener.local_addr()?;
     let port = local_addr.port();
-    let client = Arc::new(reqwest::Client::builder().build()?);
+    let client = Arc::new(
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .user_agent("YandexMusic/5.127.0 (Windows NT 10.0; Win64; x64)")
+            .build()?,
+    );
 
     let client_clone = client.clone();
     tokio::spawn(async move {
@@ -82,7 +87,16 @@ async fn handle_client(
         req = req.header("Range", r);
     }
 
-    let upstream = req.send().await?;
+    let upstream = match req.send().await {
+        Ok(resp) => resp,
+        Err(_) => {
+            let err_resp = "HTTP/1.1 502 Bad Gateway\r\n\
+                            Access-Control-Allow-Origin: *\r\n\
+                            Connection: close\r\n\r\n";
+            let _ = stream.write_all(err_resp.as_bytes()).await;
+            return Ok(());
+        }
+    };
     let status = upstream.status();
     let status_code = status.as_u16();
     let status_text = status.canonical_reason().unwrap_or("OK");

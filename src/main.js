@@ -433,7 +433,7 @@ function setupSidebarNavigation() {
         currentStationName = item.dataset.name;
         updateStationDisplay();
 
-        if (isDifferentStation || !isPlaying) {
+        if (isDifferentStation || (!isPlaying && !isLoadingTrack)) {
           await loadWaveTracks(true);
         }
       }
@@ -514,22 +514,45 @@ function updateStationDisplay() {
 }
 
 // ROTOR LOADER
-async function loadWaveTracks(autoPlayFirst = false) {
+async function loadWaveTracks(autoPlayFirst = false, isAutoRecovery = false) {
+  const loadId = ++waveLoadSessionId;
+  if (autoPlayFirst) {
+    cancelAutoSkip();
+    cancelDjTransition(true);
+    preloadedTrack = null;
+    preloadSessionId++;
+  }
   try {
     currentSourceMode = 'wave';
     updateStationDisplay();
     const res = await invoke('get_my_wave', { stationId: currentStation });
-    currentBatchId = res.batch_id;
-    trackQueue = res.tracks;
+    if (loadId !== waveLoadSessionId) return;
+
+    const tracks = Array.isArray(res?.tracks) ? res.tracks : [];
+    currentBatchId = res?.batch_id || '';
+    trackQueue = tracks;
+    preloadedTrack = null;
+    preloadSessionId++;
+    if (autoPlayFirst) {
+      currentTrackIndex = -1;
+    }
     renderQueue();
 
     if (autoPlayFirst && trackQueue.length > 0) {
-      playTrackAtIndex(0, 'next');
+      playTrackAtIndex(0, 'next', { isAutoSkip: isAutoRecovery });
     } else if (currentTrackIndex === -1 && trackQueue.length > 0) {
       setTrackPreview(trackQueue[0], 'next');
+    } else if (autoPlayFirst) {
+      isPlaying = false;
+      updatePlayState(false);
     }
   } catch (err) {
+    if (loadId !== waveLoadSessionId) return;
     console.error('Wave load error:', err);
+    if (autoPlayFirst) {
+      isPlaying = false;
+      updatePlayState(false);
+    }
   }
 }
 
@@ -1107,7 +1130,7 @@ function updateMediaSession(track) {
       navigator.mediaSession.setActionHandler('play', togglePlayPause);
       navigator.mediaSession.setActionHandler('pause', togglePlayPause);
       navigator.mediaSession.setActionHandler('previoustrack', playPrevTrack);
-      navigator.mediaSession.setActionHandler('nexttrack', playNextTrack);
+      navigator.mediaSession.setActionHandler('nexttrack', () => playNextTrack());
       navigator.mediaSession.setActionHandler('seekto', details => {
         if (details.seekTime !== undefined && !isNaN(audio.duration)) {
           audio.currentTime = details.seekTime;
@@ -1119,9 +1142,79 @@ function updateMediaSession(track) {
   }
 }
 
-// Variables for DJ Transitions & Tempo Sync
+// Concurrency tokens, DJ Transition timers & Error Circuit Breaker
+let playRequestId = 0;
+let waveLoadSessionId = 0;
+let preloadSessionId = 0;
+let djSessionId = 0;
 let transitionTimer = null;
+let djStartTimer = null;
+let djVisualTimer = null;
+let djBackspinTimer1 = null;
+let djBackspinTimer2 = null;
+let djDropWaitInterval = null;
 let tempoRampInterval = null;
+let autoSkipTimer = null;
+let consecutivePlayErrors = 0;
+const MAX_CONSECUTIVE_PLAY_ERRORS = 3;
+let isLoadingTrack = false;
+
+function cancelAutoSkip() {
+  if (autoSkipTimer) {
+    clearTimeout(autoSkipTimer);
+    autoSkipTimer = null;
+  }
+}
+
+function cancelDjTransition(pauseInactive = false) {
+  djSessionId++;
+  if (transitionTimer) {
+    clearTimeout(transitionTimer);
+    transitionTimer = null;
+  }
+  if (djStartTimer) {
+    clearTimeout(djStartTimer);
+    djStartTimer = null;
+  }
+  if (djVisualTimer) {
+    clearTimeout(djVisualTimer);
+    djVisualTimer = null;
+  }
+  if (djBackspinTimer1) {
+    clearTimeout(djBackspinTimer1);
+    djBackspinTimer1 = null;
+  }
+  if (djBackspinTimer2) {
+    clearTimeout(djBackspinTimer2);
+    djBackspinTimer2 = null;
+  }
+  if (djDropWaitInterval) {
+    clearInterval(djDropWaitInterval);
+    djDropWaitInterval = null;
+  }
+  if (tempoRampInterval) {
+    clearInterval(tempoRampInterval);
+    tempoRampInterval = null;
+  }
+  isTransitioning = false;
+  if (btnDj) {
+    btnDj.classList.remove('is-mixing');
+    const resetLabel = btnDj.querySelector('.dj-badge-label');
+    if (resetLabel) resetLabel.textContent = 'DJ';
+  }
+  if (btnDjDrop) {
+    btnDjDrop.classList.remove('is-mixing');
+  }
+  if (pauseInactive) {
+    try {
+      const inact = getInactiveAudio();
+      if (inact) {
+        inact.pause();
+        inact.playbackRate = 1.0;
+      }
+    } catch (e) {}
+  }
+}
 
 function getTrackNormalizedGain(track) {
   if (!track || typeof track.lufs !== 'number') return 1.0;
@@ -1169,34 +1262,41 @@ function resetDeckEq(deck) {
   } catch (e) {}
 }
 
-// PLAY TRACK (With directional animation, DJ seamless transitions, and deduplication)
-async function playTrackAtIndex(idx, direction = 'next') {
-  if (idx < 0 || idx >= trackQueue.length) return;
+// PLAY TRACK (With directional animation, DJ seamless transitions, and concurrency guards)
+async function playTrackAtIndex(idx, direction = 'next', options = {}) {
+  const isAutoSkip = Boolean(options && options.isAutoSkip);
+  if (idx < 0 || idx >= trackQueue.length) {
+    isLoadingTrack = false;
+    return;
+  }
+
+  const requestId = ++playRequestId;
+  isLoadingTrack = true;
 
   ensureAudioContext();
+  cancelAutoSkip();
+  cancelDjTransition(true);
+  preloadSessionId++; // Invalidate any in-flight background preload
 
-  // Cancel any in-flight DJ transition and restore clean audio state immediately
-  if (transitionTimer) {
-    clearTimeout(transitionTimer);
-    transitionTimer = null;
+  if (!isAutoSkip) {
+    consecutivePlayErrors = 0;
   }
-  if (tempoRampInterval) {
-    clearInterval(tempoRampInterval);
-    tempoRampInterval = null;
-  }
-  isTransitioning = false;
-  if (btnDj) btnDj.classList.remove('is-mixing');
 
-  const outDeck = getActiveAudio();
   try {
-    outDeck.pause();
-    outDeck.playbackRate = 1.0;
+    if (audioA) {
+      audioA.pause();
+      audioA.playbackRate = 1.0;
+    }
+    if (audioB) {
+      audioB.pause();
+      audioB.playbackRate = 1.0;
+    }
   } catch (e) {}
 
   resetDeckEq('A');
   resetDeckEq('B');
 
-  if (currentTrack && isPlaying && currentSourceMode === 'wave') {
+  if (!isAutoSkip && currentTrack && isPlaying && currentSourceMode === 'wave') {
     sendFeedback('skip');
   }
 
@@ -1211,12 +1311,12 @@ async function playTrackAtIndex(idx, direction = 'next') {
 
   // If the target track was preloaded into inactive deck, switch deck immediately for 0ms delay
   const inDeck = getInactiveAudio();
-  const isPreloaded = Boolean(preloadedTrack && preloadedTrack.id === currentTrack.id && inDeck.src);
+  const isPreloaded = Boolean(preloadedTrack && preloadedTrack.id === currentTrack.id && inDeck && inDeck.getAttribute('src'));
 
   if (isPreloaded) {
     currentDeck = currentDeck === 'A' ? 'B' : 'A';
-    preloadedTrack = null;
   }
+  preloadedTrack = null;
 
   const act = getActiveAudio();
   const actGain = currentDeck === 'A' ? deckGainA : deckGainB;
@@ -1235,20 +1335,55 @@ async function playTrackAtIndex(idx, direction = 'next') {
   }
 
   try {
-    if (!isPreloaded || !act.src) {
+    if (!isPreloaded || !act.getAttribute('src')) {
       const streamUrl = await invoke('get_stream_url', { trackId: currentTrack.id });
+      if (requestId !== playRequestId) return;
       act.src = streamUrl;
     }
 
     act.playbackRate = 1.0;
     // Silence trimming: jump straight to music start if available
-    if (currentTrack.fade && typeof currentTrack.fade.in_start === 'number' && currentTrack.fade.in_start > 0.05 && currentTrack.fade.in_start < 4.0) {
-      act.currentTime = currentTrack.fade.in_start;
-    } else {
-      act.currentTime = 0;
+    try {
+      if (currentTrack.fade && typeof currentTrack.fade.in_start === 'number' && currentTrack.fade.in_start > 0.05 && currentTrack.fade.in_start < 4.0) {
+        act.currentTime = currentTrack.fade.in_start;
+      } else {
+        act.currentTime = 0;
+      }
+    } catch (_) {}
+
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
     }
 
-    await act.play();
+    try {
+      await act.play();
+    } catch (playErr) {
+      if (requestId !== playRequestId || playErr?.name === 'AbortError' || playErr?.name === 'NotAllowedError') {
+        throw playErr;
+      }
+      if (isPreloaded) {
+        const freshUrl = await invoke('get_stream_url', { trackId: currentTrack.id });
+        if (requestId !== playRequestId) return;
+        act.src = freshUrl;
+        act.playbackRate = 1.0;
+        try {
+          act.currentTime = 0;
+        } catch (_) {}
+        await act.play();
+      } else {
+        throw playErr;
+      }
+    }
+
+    if (requestId !== playRequestId) {
+      try {
+        act.pause();
+      } catch (_) {}
+      return;
+    }
+
+    isLoadingTrack = false;
+    consecutivePlayErrors = 0;
     isPlaying = true;
     updatePlayState(true);
     if (currentSourceMode === 'wave') {
@@ -1260,8 +1395,37 @@ async function playTrackAtIndex(idx, direction = 'next') {
       prefetchNextBatch();
     }
   } catch (err) {
+    if (requestId !== playRequestId) return;
+    isLoadingTrack = false;
+
+    if (err && err.name === 'AbortError') {
+      console.warn('Play aborted safely:', err);
+      return;
+    }
+    if (err && err.name === 'NotAllowedError') {
+      console.warn('Autoplay blocked by browser policy:', err);
+      isPlaying = false;
+      updatePlayState(false);
+      return;
+    }
+
     console.error('Play error:', err);
-    playNextTrack();
+    consecutivePlayErrors++;
+    isPlaying = false;
+    updatePlayState(false);
+
+    if (consecutivePlayErrors >= MAX_CONSECUTIVE_PLAY_ERRORS) {
+      console.error(`Stopped auto-skipping after ${consecutivePlayErrors} consecutive playback errors.`);
+      return;
+    }
+
+    cancelAutoSkip();
+    const failedRequestId = requestId;
+    autoSkipTimer = setTimeout(() => {
+      autoSkipTimer = null;
+      if (failedRequestId !== playRequestId) return;
+      playNextTrack({ isAutoSkip: true });
+    }, 650);
   }
 }
 
@@ -1409,6 +1573,7 @@ function getNextTrackIndex() {
 }
 
 async function preloadNextTrack() {
+  if (isTransitioning || isLoadingTrack) return;
   const nextIdx = getNextTrackIndex();
   if (nextIdx === null) {
     if (currentSourceMode === 'wave') {
@@ -1419,15 +1584,23 @@ async function preloadNextTrack() {
   const nextTrack = trackQueue[nextIdx];
   if (!nextTrack || preloadedTrack?.id === nextTrack.id) return;
 
+  const myPreloadId = ++preloadSessionId;
+  const targetDeck = currentDeck === 'A' ? 'B' : 'A';
+  const targetGain = targetDeck === 'A' ? deckGainA : deckGainB;
+
   try {
-    const inact = getInactiveAudio();
-    const inactGain = currentDeck === 'A' ? deckGainB : deckGainA;
-    if (inactGain && audioCtx) {
-      inactGain.gain.setValueAtTime(0.0, audioCtx.currentTime);
+    if (targetGain && audioCtx) {
+      targetGain.gain.setValueAtTime(0.0, audioCtx.currentTime);
     }
     const streamUrl = await invoke('get_stream_url', { trackId: nextTrack.id });
-    inact.src = streamUrl;
-    inact.load();
+    if (myPreloadId !== preloadSessionId || isTransitioning || isLoadingTrack || currentDeck === targetDeck) {
+      return;
+    }
+    const inact = targetDeck === 'A' ? audioA : audioB;
+    if (inact) {
+      inact.src = streamUrl;
+      inact.load();
+    }
     preloadedTrack = nextTrack;
   } catch (err) {
     console.warn('Preload warning:', err);
@@ -1529,15 +1702,27 @@ function playDjNoiseRiser(startTime, duration = 1.2) {
   }
 }
 
-function executeDjBackspin(deckAudio, startTime, duration = 1.0) {
+function executeDjBackspin(deckAudio, startTime, duration = 1.0, expectedDjSession = djSessionId) {
   if (!deckAudio) return;
   try {
+    if (djBackspinTimer1) {
+      clearTimeout(djBackspinTimer1);
+      djBackspinTimer1 = null;
+    }
+    if (djBackspinTimer2) {
+      clearTimeout(djBackspinTimer2);
+      djBackspinTimer2 = null;
+    }
     const now = audioCtx ? audioCtx.currentTime : 0;
     const delayMs = Math.max(0, (startTime - now) * 1000);
-    setTimeout(() => {
+    djBackspinTimer1 = setTimeout(() => {
+      djBackspinTimer1 = null;
+      if (expectedDjSession !== djSessionId) return;
       try {
         deckAudio.playbackRate = 2.4;
-        setTimeout(() => {
+        djBackspinTimer2 = setTimeout(() => {
+          djBackspinTimer2 = null;
+          if (expectedDjSession !== djSessionId) return;
           try {
             deckAudio.playbackRate = 0.25;
           } catch (e) {}
@@ -1548,12 +1733,14 @@ function executeDjBackspin(deckAudio, startTime, duration = 1.0) {
 }
 
 async function executeDjTransition(nextIdx, isManualTrigger = false) {
-  if (isTransitioning) return;
+  if (isTransitioning || isLoadingTrack) return;
   if (nextIdx < 0 || nextIdx >= trackQueue.length) return;
 
   const nextTrack = trackQueue[nextIdx];
   if (!nextTrack) return;
 
+  const myDjSession = ++djSessionId;
+  const myPlayReq = playRequestId;
   isTransitioning = true;
   ensureAudioContext();
   if (btnDj) btnDj.classList.add('is-mixing');
@@ -1578,15 +1765,16 @@ async function executeDjTransition(nextIdx, isManualTrigger = false) {
   const incomingSend = currentDeck === 'A' ? djDelaySendB : djDelaySendA;
 
   // Ensure incoming audio is loaded
-  if (!incomingAudio.src || incomingAudio.src === '' || preloadedTrack?.id !== nextTrack.id) {
+  if (!incomingAudio.getAttribute('src') || preloadedTrack?.id !== nextTrack.id) {
     try {
       const streamUrl = await invoke('get_stream_url', { trackId: nextTrack.id });
+      if (myDjSession !== djSessionId || myPlayReq !== playRequestId) return;
       incomingAudio.src = streamUrl;
     } catch (err) {
+      if (myDjSession !== djSessionId || myPlayReq !== playRequestId) return;
       console.error('DJ transition failed to get URL:', err);
-      isTransitioning = false;
-      if (btnDj) btnDj.classList.remove('is-mixing');
-      playTrackAtIndex(nextIdx, 'next');
+      cancelDjTransition(false);
+      playTrackAtIndex(nextIdx, 'next', { isAutoSkip: !isManualTrigger });
       return;
     }
   }
@@ -1662,7 +1850,9 @@ async function executeDjTransition(nextIdx, isManualTrigger = false) {
 
   // Intelligent Hot Cue selection for incoming track (Intro, First Drop, or Mid-track Peak Drop)
   const inStart = getIncomingCuePoint(nextTrack, currentTrack, isManualTrigger, technique, blendDuration);
-  incomingAudio.currentTime = inStart;
+  try {
+    incomingAudio.currentTime = inStart;
+  } catch (_) {}
 
   const now = audioCtx ? audioCtx.currentTime : 0;
   const t0 = now + quantizeDelay;
@@ -1724,7 +1914,7 @@ async function executeDjTransition(nextIdx, isManualTrigger = false) {
         incomingIsoLow.gain.setValueAtTime(0, tDrop);
       }
     } else if (technique === 'spinback') {
-      executeDjBackspin(outgoingAudio, tDrop - 0.9, 0.9);
+      executeDjBackspin(outgoingAudio, tDrop - 0.9, 0.9, myDjSession);
       if (outgoingGain) {
         outgoingGain.gain.cancelScheduledValues(now);
         outgoingGain.gain.setValueAtTime(targetOutGain, now);
@@ -1802,12 +1992,18 @@ async function executeDjTransition(nextIdx, isManualTrigger = false) {
 
   // Start incoming audio right on the quantized beat!
   const startDelayMs = Math.max(0, quantizeDelay * 1000);
-  setTimeout(() => {
+  if (djStartTimer) clearTimeout(djStartTimer);
+  djStartTimer = setTimeout(() => {
+    djStartTimer = null;
+    if (myDjSession !== djSessionId || myPlayReq !== playRequestId) return;
     incomingAudio.play().catch(e => console.warn('DJ incoming play error:', e));
   }, startDelayMs);
 
   // Synchronize visual identity (title, cover, queue) EXACTLY ON THE DROP!
-  setTimeout(() => {
+  if (djVisualTimer) clearTimeout(djVisualTimer);
+  djVisualTimer = setTimeout(() => {
+    djVisualTimer = null;
+    if (myDjSession !== djSessionId || myPlayReq !== playRequestId) return;
     currentTrackIndex = nextIdx;
     currentTrack = nextTrack;
     setTrackPreview(currentTrack, 'next');
@@ -1827,6 +2023,8 @@ async function executeDjTransition(nextIdx, isManualTrigger = false) {
   const totalDurationSec = quantizeDelay + blendDuration + 4 * beatSec + 0.5;
   if (transitionTimer) clearTimeout(transitionTimer);
   transitionTimer = setTimeout(() => {
+    transitionTimer = null;
+    if (myDjSession !== djSessionId || myPlayReq !== playRequestId) return;
     outgoingAudio.pause();
     outgoingAudio.currentTime = 0;
     outgoingAudio.removeAttribute('src'); // Flush decoded audio buffer from RAM
@@ -1839,7 +2037,6 @@ async function executeDjTransition(nextIdx, isManualTrigger = false) {
     }
     isTransitioning = false;
     preloadedTrack = null;
-    transitionTimer = null;
     invoke('trim_memory').catch(() => {});
 
     if (btnDj) {
@@ -1855,6 +2052,11 @@ async function executeDjTransition(nextIdx, isManualTrigger = false) {
       let s = 0;
       if (tempoRampInterval) clearInterval(tempoRampInterval);
       tempoRampInterval = setInterval(() => {
+        if (myDjSession !== djSessionId || myPlayReq !== playRequestId) {
+          clearInterval(tempoRampInterval);
+          tempoRampInterval = null;
+          return;
+        }
         s++;
         const p = s / steps;
         activeEl.playbackRate = tempoRatio + (1.0 - tempoRatio) * p;
@@ -1872,19 +2074,25 @@ async function executeDjTransition(nextIdx, isManualTrigger = false) {
   }, totalDurationSec * 1000);
 }
 
-function playNextTrack() {
+function playNextTrack(options = {}) {
+  const isAutoSkip = Boolean(options && options.isAutoSkip);
+  if (!isAutoSkip) {
+    cancelAutoSkip();
+    consecutivePlayErrors = 0;
+  }
+
   if (trackQueue.length === 0) {
     if (currentSourceMode === 'wave') {
-      loadWaveTracks(true);
+      loadWaveTracks(true, isAutoSkip);
     }
     return;
   }
 
   const nextIdx = getNextTrackIndex();
   if (nextIdx !== null) {
-    playTrackAtIndex(nextIdx, 'next');
+    playTrackAtIndex(nextIdx, 'next', { isAutoSkip });
   } else if (currentSourceMode === 'wave') {
-    loadWaveTracks(true);
+    loadWaveTracks(true, isAutoSkip);
   }
 }
 
@@ -1908,6 +2116,8 @@ function playPrevTrack() {
 
 function togglePlayPause() {
   ensureAudioContext();
+  cancelAutoSkip();
+
   if (!currentTrack) {
     if (trackQueue.length > 0) {
       playTrackAtIndex(0, 'next');
@@ -1917,12 +2127,45 @@ function togglePlayPause() {
     return;
   }
 
-  if (audio.paused) {
-    audio.play();
-    isPlaying = true;
-    updatePlayState(true);
+  if (isLoadingTrack) {
+    playRequestId++;
+    isLoadingTrack = false;
+    cancelDjTransition(true);
+    try {
+      if (audioA) audioA.pause();
+      if (audioB) audioB.pause();
+    } catch (e) {}
+    isPlaying = false;
+    updatePlayState(false);
+    return;
+  }
+
+  const act = getActiveAudio();
+  if (act && act.paused) {
+    if (!act.getAttribute('src') || act.error) {
+      playTrackAtIndex(currentTrackIndex >= 0 ? currentTrackIndex : 0, 'next');
+      return;
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+    act.play()
+      .then(() => {
+        isPlaying = true;
+        updatePlayState(true);
+      })
+      .catch(err => {
+        if (err && err.name === 'AbortError') return;
+        console.warn('Resume play warning, reloading track:', err);
+        playTrackAtIndex(currentTrackIndex >= 0 ? currentTrackIndex : 0, 'next');
+      });
   } else {
-    audio.pause();
+    cancelDjTransition(true);
+    if (act) {
+      try {
+        act.pause();
+      } catch (e) {}
+    }
     isPlaying = false;
     updatePlayState(false);
   }
@@ -2110,22 +2353,27 @@ function setupDjControls() {
   // Instant DJ Drop button
   if (btnDjDrop) {
     btnDjDrop.addEventListener('click', () => {
-      if (isTransitioning) return;
+      if (isTransitioning || isLoadingTrack) return;
       const nextIdx = getNextTrackIndex();
       if (nextIdx === null) return;
 
       if (!djVocalFreeMix || analyzeVocalPresence()) {
         executeDjTransition(nextIdx, true);
       } else {
+        if (djDropWaitInterval) {
+          clearInterval(djDropWaitInterval);
+          djDropWaitInterval = null;
+        }
         // Singer is currently mid-word: wait up to 500ms for vocal breath/pause
         btnDjDrop.classList.add('is-mixing');
         let waited = 0;
-        const checkInterval = setInterval(() => {
+        djDropWaitInterval = setInterval(() => {
           waited += 50;
           if (analyzeVocalPresence() || waited >= 500) {
-            clearInterval(checkInterval);
+            clearInterval(djDropWaitInterval);
+            djDropWaitInterval = null;
             btnDjDrop.classList.remove('is-mixing');
-            if (!isTransitioning) executeDjTransition(nextIdx, true);
+            if (!isTransitioning && !isLoadingTrack) executeDjTransition(nextIdx, true);
           }
         }, 50);
       }
@@ -2266,6 +2514,7 @@ function setupAudioEvents() {
     deckEl.addEventListener('playing', () => {
       if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
       if (currentDeck === deckName) {
+        consecutivePlayErrors = 0;
         isPlaying = true;
         updatePlayState(true);
         if (currentTrack) updateMediaSession(currentTrack);
@@ -2299,51 +2548,53 @@ function setupAudioEvents() {
       // Real-time animated lyrics highlight and autoscroll
       updateLyricsHighlight(cur);
 
-      // 1. Dynamic Smart Preload
-      const earlyMixWindow = (dur > 55 && djEarlyMix)
-        ? Math.max(20, dur - Math.min(36, Math.max(24, dur * 0.18)))
-        : (currentTrack?.fade?.out_start || (dur - djCrossfadeDuration));
+      if (isPlaying && !deckEl.paused && !isLoadingTrack) {
+        // 1. Dynamic Smart Preload
+        const earlyMixWindow = (dur > 55 && djEarlyMix)
+          ? Math.max(20, dur - Math.min(36, Math.max(24, dur * 0.18)))
+          : (currentTrack?.fade?.out_start || (dur - djCrossfadeDuration));
 
-      if (dur > 20 && cur >= (earlyMixWindow - 14) && !preloadedTrack && !isTransitioning) {
-        preloadNextTrack();
-      }
+        if (dur > 20 && cur >= (earlyMixWindow - 14) && !preloadedTrack && !isTransitioning) {
+          preloadNextTrack();
+        }
 
-      // 2. Trigger Neural Studio DJ Beat Transition at Golden Cue Point
-      if (isDjMode && !isTransitioning && dur > 16) {
-        let shouldTrigger = false;
+        // 2. Trigger Neural Studio DJ Beat Transition at Golden Cue Point
+        if (isDjMode && !isTransitioning && dur > 16 && cur > 5) {
+          let shouldTrigger = false;
 
-        if (djEarlyMix && dur > 55) {
-          // Within early mix window (24-36s remaining):
-          if (cur >= earlyMixWindow) {
-            const bpm = currentTrack?.bpm || 120;
-            const barSec = (60 / bpm) * 4;
-            const phraseSec = barSec * 4; // 16 beats musical phrase
-            const phraseOffset = cur % phraseSec;
+          if (djEarlyMix && dur > 55) {
+            // Within early mix window (24-36s remaining):
+            if (cur >= earlyMixWindow) {
+              const bpm = currentTrack?.bpm || 120;
+              const barSec = (60 / bpm) * 4;
+              const phraseSec = barSec * 4; // 16 beats musical phrase
+              const phraseOffset = cur % phraseSec;
 
-            // Vocal-Free analysis: check if singer stopped and only melody is playing!
-            const isMelodyOnly = djVocalFreeMix ? analyzeVocalPresence() : true;
+              // Vocal-Free analysis: check if singer stopped and only melody is playing!
+              const isMelodyOnly = djVocalFreeMix ? analyzeVocalPresence() : true;
 
-            // Trigger when vocals have finished (melody only) and on a phrase boundary!
-            if (isMelodyOnly && (phraseOffset < 0.4 || cur >= (dur - 18))) {
-              shouldTrigger = true;
-            } else if (phraseOffset < 0.25 && cur >= (dur - 20)) {
+              // Trigger when vocals have finished (melody only) and on a phrase boundary!
+              if (isMelodyOnly && (phraseOffset < 0.4 || cur >= (dur - 18))) {
+                shouldTrigger = true;
+              } else if (phraseOffset < 0.25 && cur >= (dur - 20)) {
+                shouldTrigger = true;
+              }
+            }
+          } else {
+            // Classic trigger at outCue
+            const outCue = (currentTrack?.fade && typeof currentTrack.fade.out_start === 'number' && currentTrack.fade.out_start > 15)
+              ? currentTrack.fade.out_start
+              : (dur - djCrossfadeDuration);
+            if (cur >= outCue) {
               shouldTrigger = true;
             }
           }
-        } else {
-          // Classic trigger at outCue
-          const outCue = (currentTrack?.fade && typeof currentTrack.fade.out_start === 'number' && currentTrack.fade.out_start > 15)
-            ? currentTrack.fade.out_start
-            : (dur - djCrossfadeDuration);
-          if (cur >= outCue) {
-            shouldTrigger = true;
-          }
-        }
 
-        if (shouldTrigger) {
-          const nextIdx = getNextTrackIndex();
-          if (nextIdx !== null) {
-            executeDjTransition(nextIdx, false);
+          if (shouldTrigger) {
+            const nextIdx = getNextTrackIndex();
+            if (nextIdx !== null) {
+              executeDjTransition(nextIdx, false);
+            }
           }
         }
       }
@@ -2356,7 +2607,14 @@ function setupAudioEvents() {
     });
 
     deckEl.addEventListener('ended', () => {
-      if (currentDeck === deckName && !isTransitioning) {
+      if (
+        currentDeck === deckName &&
+        !isTransitioning &&
+        !isLoadingTrack &&
+        deckEl.getAttribute('src') &&
+        !isNaN(deckEl.duration) &&
+        deckEl.duration > 0
+      ) {
         if (currentSourceMode === 'wave') {
           sendFeedback('trackFinished');
         }
@@ -3206,7 +3464,13 @@ function setupSettingsModal() {
     logoutBtn.addEventListener('click', async () => {
       if (confirm('Вы уверены, что хотите выйти из аккаунта?')) {
         try {
-          if (audio) audio.pause();
+          playRequestId++;
+          waveLoadSessionId++;
+          preloadSessionId++;
+          isLoadingTrack = false;
+          cancelAutoSkip();
+          cancelDjTransition(true);
+          if (audioA) audioA.pause();
           if (audioB) audioB.pause();
           isPlaying = false;
           updatePlayState(false);

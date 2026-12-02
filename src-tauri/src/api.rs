@@ -109,6 +109,8 @@ impl YandexMusicClient {
 
         let client = reqwest::Client::builder()
             .default_headers(headers)
+            .connect_timeout(std::time::Duration::from_secs(8))
+            .timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap_or_default();
 
@@ -278,6 +280,10 @@ impl YandexMusicClient {
             .await
             .map_err(|e| format!("Failed to get download-info: {}", e))?;
 
+        if !resp.status().is_success() {
+            return Err(format!("Download-info error: HTTP {}", resp.status()));
+        }
+
         let json: serde_json::Value = resp
             .json()
             .await
@@ -290,6 +296,7 @@ impl YandexMusicClient {
         // Prioritize highest bitrate mp3 (e.g. 320 kbps, then 192)
         let mut download_info_url = None;
         let mut best_bitrate = 0;
+        let mut chosen_codec = "mp3".to_string();
 
         for item in results {
             let codec = item["codec"].as_str().unwrap_or("");
@@ -299,13 +306,22 @@ impl YandexMusicClient {
                     best_bitrate = bitrate;
                     if let Some(url) = item["downloadInfoUrl"].as_str() {
                         download_info_url = Some(url.to_string());
+                        chosen_codec = "mp3".to_string();
                     }
                 }
             }
         }
 
+        if download_info_url.is_none() {
+            if let Some(first) = results.first() {
+                if let Some(url) = first["downloadInfoUrl"].as_str() {
+                    download_info_url = Some(url.to_string());
+                    chosen_codec = first["codec"].as_str().unwrap_or("mp3").to_string();
+                }
+            }
+        }
+
         let download_info_url = download_info_url
-            .or_else(|| results.first().and_then(|i| i["downloadInfoUrl"].as_str().map(String::from)))
             .ok_or_else(|| "No valid downloadInfoUrl found".to_string())?;
 
         // Request storage metadata XML
@@ -315,6 +331,10 @@ impl YandexMusicClient {
             .send()
             .await
             .map_err(|e| format!("Storage XML request failed: {}", e))?;
+
+        if !meta_resp.status().is_success() {
+            return Err(format!("Storage XML error: HTTP {}", meta_resp.status()));
+        }
 
         let meta_text = meta_resp
             .text()
@@ -361,7 +381,7 @@ impl YandexMusicClient {
         let digest = hasher.finalize();
         let sign = format!("{:x}", digest);
 
-        let stream_url = format!("https://{}/get-mp3/{}/{}{}", host, sign, ts, path);
+        let stream_url = format!("https://{}/get-{}/{}/{}{}", host, chosen_codec, sign, ts, path);
         Ok(stream_url)
     }
 
